@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,18 +8,50 @@ late SharedPreferences prefs;
 final guest = <String, List<List<int>>>{};
 final rnd = Random();
 
+// Configuración (se guarda en shared_preferences)
+final themeMode = ValueNotifier<int>(0); // 0 blanco, 1 gris, 2 negro
+bool soundOn = true;
+bool learnInline = false;
+final player = AudioPlayer();
+
+int cl(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
+double cl01(double v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+String pct(double v) => '${(v * 100).round()} %';
+int argmax(List<double> v) => v.indexOf(v.reduce(max));
+
+ThemeData buildTheme(int t) {
+  final dark = t == 2;
+  final bg = [Colors.white, const Color(0xFFD9D9D9), Colors.black][t];
+  final fg = dark ? Colors.white : Colors.black;
+  return ThemeData(
+    fontFamily: 'serif',
+    colorScheme: ColorScheme.fromSeed(
+        seedColor: Colors.grey,
+        brightness: dark ? Brightness.dark : Brightness.light,
+        dynamicSchemeVariant: DynamicSchemeVariant.monochrome),
+    scaffoldBackgroundColor: bg,
+    appBarTheme: AppBarTheme(backgroundColor: bg, foregroundColor: fg, elevation: 0),
+  );
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   prefs = await SharedPreferences.getInstance();
-  runApp(MaterialApp(
-    debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.grey,
-            dynamicSchemeVariant: DynamicSchemeVariant.monochrome)),
-    home: const Home(),
+  themeMode.value = prefs.getInt('theme') ?? 0;
+  soundOn = prefs.getBool('sound') ?? true;
+  learnInline = prefs.getBool('inline') ?? false;
+  runApp(ValueListenableBuilder<int>(
+    valueListenable: themeMode,
+    builder: (_, t, __) => MaterialApp(
+      title: 'Ka shi pun',
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(t),
+      home: const Home(),
+    ),
   ));
 }
+
+// ───────────────────────── Juegos de opciones ─────────────────────────
 
 class Game {
   final String id, name, rules;
@@ -32,14 +65,16 @@ int pares(int u, int a) => (u + a) % 2 == 0 ? -1 : 1;
 int moneda(int u, int a) => u == a ? 1 : -1;
 
 const games = [
-  Game('ppt', 'Piedra, papel o tijera', 'Elige tu jugada.', ['✊ Piedra', '✋ Papel', '✌️ Tijera'], ppt),
+  Game('ppt', 'Piedra, papel o tijera', 'Elige tu jugada.', ['Piedra', 'Papel', 'Tijera'], ppt),
   Game('par', 'Pares o nones', 'Tú vas a pares. Muestra 1 o 2 dedos.', ['1 dedo', '2 dedos'], pares),
   Game('mon', 'Cara o sello', 'Elige en secreto. La app intenta adivinar.', ['Cara', 'Sello'], moneda),
 ];
 
+String symId(Game g, int i) => '${g.id}$i';
+
 const names = ['Tus favoritas', 'Tu última jugada', 'Tus 2 últimas', 'Última jugada de ambos', 'Red neuronal'];
 
-int argmax(List<double> v) => v.indexOf(v.reduce(max));
+// ───────────────────────── Aprendizaje (ML) ─────────────────────────
 
 /// Red neuronal: entradas = 3 últimas rondas, 10 neuronas ocultas.
 class Net {
@@ -149,6 +184,114 @@ class Brain {
   }
 }
 
+// ───────────────────────── Juego: adivinar el número ─────────────────────────
+
+const nnames = ['Tus números favoritos', 'Tu intento anterior', 'Tus saltos', 'Tus 2 últimos intentos', 'Red neuronal'];
+
+/// Aprende cómo adivinas tú. Para límites grandes agrupa los números en
+/// B zonas (máximo 20); con límites chicos cada número es su propia zona.
+class NumBrain {
+  final int N, B;
+  final Net net;
+  final hist = <List<int>>[]; // [tu número, número de la app]
+  final bins = <List<int>>[]; // lo mismo, pero en zonas
+  final conf = <double>[]; // probabilidad que el mejor método daba a tu jugada
+  final tables = <String, List<double>>{};
+  late final List<double> jumps;
+  final score = List<double>.filled(5, 0);
+  final hits = List<int>.filled(5, 0);
+
+  NumBrain(this.N)
+      : B = min(N, 20),
+        net = Net(min(N, 20)) {
+    jumps = List<double>.filled(2 * B - 1, 0);
+  }
+
+  int bin(int x) => (x - 1) * B ~/ N;
+  int lo(int b) => (b * N + B - 1) ~/ B + 1;
+  int hi(int b) => ((b + 1) * N + B - 1) ~/ B;
+  String zona(int b) => lo(b) == hi(b) ? '${lo(b)}' : '${lo(b)} a ${hi(b)}';
+
+  List<double> norm(List<double> c) {
+    final s = c.reduce((a, b) => a + b) + .5 * c.length;
+    return [for (final v in c) (v + .5) / s];
+  }
+
+  List<String> keys() {
+    final l = bins.length;
+    return [
+      'f',
+      'a${l > 0 ? bins[l - 1][0] : ''}',
+      'b${l > 1 ? '${bins[l - 2][0]}-${bins[l - 1][0]}' : ''}',
+    ];
+  }
+
+  List<List<double>> predict() {
+    final k = keys();
+    List<double> tab(String key) => norm(tables[key] ?? List<double>.filled(B, 0));
+    final out = <List<double>>[tab(k[0]), tab(k[1])];
+    if (bins.isEmpty) {
+      out.add(List<double>.filled(B, 1 / B));
+    } else {
+      final prev = bins.last[0];
+      final w = [for (var x = 0; x < B; x++) jumps[x - prev + B - 1] + .5];
+      final s = w.reduce((a, b) => a + b);
+      out.add([for (final v in w) v / s]);
+    }
+    out.add(tab(k[2]));
+    out.add(net.output(net.hidden(net.input(bins))));
+    return out;
+  }
+
+  /// Número secreto de la app: de una zona con la probabilidad más baja.
+  int pick(List<double> p) {
+    final m = p.reduce(min);
+    final c = [for (var i = 0; i < B; i++) if (p[i] <= m + 1e-9) i];
+    final b = c[rnd.nextInt(c.length)];
+    return lo(b) + rnd.nextInt(hi(b) - lo(b) + 1);
+  }
+
+  void learn(int u, int a) {
+    final ub = bin(u), ab = bin(a);
+    final p = predict();
+    conf.add(p[argmax(score)][ub]);
+    for (var i = 0; i < 5; i++) {
+      score[i] = score[i] * .9 + p[i][ub];
+      if (p[i][ub] == p[i].reduce(max) && p[i][ub] > 1 / B + .001) hits[i]++;
+    }
+    for (final k in keys()) {
+      final c = tables.putIfAbsent(k, () => List<double>.filled(B, 0));
+      for (var i = 0; i < B; i++) {
+        c[i] *= .95;
+      }
+      c[ub] += 1;
+    }
+    if (bins.isNotEmpty) {
+      for (var i = 0; i < jumps.length; i++) {
+        jumps[i] *= .95;
+      }
+      jumps[ub - bins.last[0] + B - 1] += 1;
+    }
+    net.train(bins, ub);
+    bins.add([ub, ab]);
+    hist.add([u, a]);
+  }
+}
+
+// ───────────────────────── Datos para las gráficas ─────────────────────────
+
+class LearnData {
+  final String title;
+  final List<double> curve;
+  final double chance, maxY;
+  final List<String> labels;
+  final List<int> hits;
+  final int total;
+  LearnData(this.title, this.curve, this.chance, this.maxY, this.labels, this.hits, this.total);
+}
+
+// ───────────────────────── Pantallas ─────────────────────────
+
 class Home extends StatefulWidget {
   const Home({super.key});
   @override
@@ -181,7 +324,13 @@ class _HomeState extends State<Home> {
     return Scaffold(
       body: SafeArea(
         child: ListView(padding: const EdgeInsets.all(20), children: [
-          Center(child: ClipRRect(borderRadius: BorderRadius.circular(24), child: Image.asset('logo.png', height: 180))),
+          Align(
+              alignment: Alignment.centerRight,
+              child: IconButton(
+                  tooltip: 'Configuración',
+                  icon: const Icon(Icons.settings_outlined),
+                  onPressed: () => open(const Ajustes()))),
+          Center(child: ClipRRect(borderRadius: BorderRadius.circular(24), child: Image.asset('logo.png', height: 160))),
           const SizedBox(height: 20),
           const Text('¿Quién juega?'),
           Wrap(spacing: 8, children: [
@@ -197,13 +346,116 @@ class _HomeState extends State<Home> {
           ]),
           const SizedBox(height: 16),
           for (final g in games)
-            Card(child: ListTile(title: Text(g.name), trailing: const Icon(Icons.chevron_right), onTap: () => open(Play(g, user)))),
-          Card(child: ListTile(title: const Text('¿Cómo aprende?'), trailing: const Icon(Icons.help_outline), onTap: () => open(const Help()))),
+            ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(g.name),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => open(Play(g, user))),
+          ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Adivina el número'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => open(NumPlay(user))),
+          ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('¿Cómo aprende?'),
+              trailing: const Icon(Icons.help_outline),
+              onTap: () => open(const Help())),
         ]),
       ),
     );
   }
 }
+
+class Ajustes extends StatefulWidget {
+  const Ajustes({super.key});
+  @override
+  State<Ajustes> createState() => _AjustesState();
+}
+
+class _AjustesState extends State<Ajustes> {
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Configuración')),
+        body: ListView(padding: const EdgeInsets.all(20), children: [
+          const Text('Tema'),
+          const SizedBox(height: 8),
+          SegmentedButton<int>(
+            segments: const [
+              ButtonSegment(value: 0, label: Text('Blanco')),
+              ButtonSegment(value: 1, label: Text('Gris')),
+              ButtonSegment(value: 2, label: Text('Negro')),
+            ],
+            selected: {themeMode.value},
+            onSelectionChanged: (s) {
+              themeMode.value = s.first;
+              prefs.setInt('theme', s.first);
+              setState(() {});
+            },
+          ),
+          const SizedBox(height: 12),
+          SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Sonido'),
+              value: soundOn,
+              onChanged: (v) {
+                soundOn = v;
+                prefs.setBool('sound', v);
+                setState(() {});
+              }),
+          SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Ver aprendizaje en la ventana del juego'),
+              subtitle: const Text('Aparece como panel plegable debajo del juego.'),
+              value: learnInline,
+              onChanged: (v) {
+                learnInline = v;
+                prefs.setBool('inline', v);
+                setState(() {});
+              }),
+        ]),
+      );
+}
+
+void playSound(int r) {
+  if (!soundOn || r == 0) return;
+  try {
+    player.play(AssetSource(r == -1 ? 'win.wav' : 'lose.wav')).catchError((_) {});
+  } catch (_) {}
+}
+
+Future<int?> askNumber(BuildContext context, String title, int initial) {
+  final ctl = TextEditingController(text: '$initial');
+  return showDialog<int>(
+      context: context,
+      builder: (c) => AlertDialog(
+            title: Text(title),
+            content: TextField(controller: ctl, autofocus: true, keyboardType: TextInputType.number),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, int.tryParse(ctl.text.trim())), child: const Text('Aceptar'))
+            ],
+          ));
+}
+
+/// Misma estructura para todos los juegos: tablilla de la app arriba,
+/// información al medio y mis tablillas abajo.
+Widget gameLayout({
+  required Widget header,
+  required Widget top,
+  required List<Widget> middle,
+  required Widget bottom,
+}) =>
+    Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(children: [
+        header,
+        const SizedBox(height: 8),
+        top,
+        const SizedBox(height: 8),
+        Expanded(child: ListView(children: middle)),
+        bottom,
+      ]),
+    );
 
 class Play extends StatefulWidget {
   final Game game;
@@ -215,7 +467,10 @@ class Play extends StatefulWidget {
 
 class _PlayState extends State<Play> {
   late Brain brain;
-  String last = '';
+  String verdict = '', detail = '';
+  int? mine, appPick;
+  bool shown = false;
+  int rondaId = 0;
   Game get g => widget.game;
   bool get isGuest => widget.user == 'Invitado';
   String get key => 'h_${g.id}_${widget.user}';
@@ -253,114 +508,93 @@ class _PlayState extends State<Play> {
     final choices = [for (var a = 0; a < n; a++) if (young || ev[a] > top - 1e-9) a];
     final a = choices[rnd.nextInt(choices.length)];
     double prob(int r) => [for (var x = 0; x < n; x++) if (g.result(x, a) == r) p[x]].fold(0.0, (s, v) => s + v);
-    String pc(double v) => '${(v * 100).round()} %';
     final r = g.result(u, a);
-    var text = 'Tú: ${g.options[u]}   App: ${g.options[a]}\n'
-        '${r == 1 ? 'Gana la app' : r == -1 ? '¡Ganaste!' : 'Empate'}\n\n';
-    text += young
+    final vtxt = r == 1 ? 'Gana la app' : r == -1 ? '¡Ganaste!' : 'Empate';
+    final dtxt = young
         ? 'Todavía te estoy conociendo (juego al azar).'
         : 'Antes de que eligieras, estimaba:\n'
-            '${[for (var x = 0; x < n; x++) '${g.options[x]} ${pc(p[x])}'].join(' · ')}\n'
-            'Gana la app ${pc(prob(1))} · Empate ${pc(prob(0))} · Ganas tú ${pc(prob(-1))}\n'
+            '${[for (var x = 0; x < n; x++) '${g.options[x]} ${pct(p[x])}'].join(' · ')}\n'
+            'Gana la app ${pct(prob(1))} · Empate ${pct(prob(0))} · Ganas tú ${pct(prob(-1))}\n'
             'Le hice caso a: ${names[best]}';
+    final id = ++rondaId;
     setState(() {
       brain.learn(u, a);
-      last = text;
+      mine = u;
+      appPick = a;
+      shown = true;
+      verdict = vtxt;
+      detail = dtxt;
     });
     save();
+    playSound(r);
+    Future.delayed(const Duration(milliseconds: 1800), () {
+      if (mounted && id == rondaId) setState(() => shown = false);
+    });
   }
 
-  @override
-  Widget build(BuildContext context) {
+  LearnData data() {
     final results = [for (final r in brain.hist) g.result(r[0], r[1])];
-    final total = results.length;
     final curve = <double>[
-      for (var i = 0; i < total; i++)
+      for (var i = 0; i < results.length; i++)
         (() {
           final w = results.sublist(max(0, i - 19), i + 1);
           return w.where((r) => r == 1).length / w.length;
         })()
     ];
+    return LearnData('Victorias de la app (últimas 20)', curve,
+        g.options.length == 3 ? 1 / 3 : .5, 1, names, brain.hits, results.length);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final results = [for (final r in brain.hist) g.result(r[0], r[1])];
     int count(int r) => results.where((x) => x == r).length;
     return Scaffold(
       appBar: AppBar(title: Text(g.name), actions: [
+        if (!learnInline)
+          IconButton(
+              tooltip: 'Ver aprendizaje',
+              icon: const Icon(Icons.show_chart),
+              onPressed: () => Navigator.push(
+                  context, MaterialPageRoute(builder: (_) => Aprendizaje(g.name, data())))),
         IconButton(
             tooltip: 'Borrar aprendizaje',
             icon: const Icon(Icons.delete_outline),
             onPressed: () {
               setState(() {
                 brain = Brain(g.options.length);
-                last = '';
+                verdict = '';
+                detail = '';
+                shown = false;
+                rondaId++;
               });
               save();
             })
       ]),
-      body: ListView(padding: const EdgeInsets.all(16), children: [
-        Text('${widget.user} · ${g.rules}'),
-        const SizedBox(height: 12),
-        Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
-          for (var i = 0; i < g.options.length; i++)
-            FilledButton.tonal(onPressed: () => play(i), child: Text(g.options[i]))
-        ]),
-        Card(child: Padding(padding: const EdgeInsets.all(12), child: Text(last.isEmpty ? 'Juega para empezar.' : last))),
-        Text('Marcador: tú ${count(-1)} · app ${count(1)} · empates ${count(0)}'),
-        const SizedBox(height: 16),
-        const Text('Aprendizaje: % ganado por la app (últimas 20). Línea fina = suerte.'),
-        SizedBox(height: 160, child: CustomPaint(painter: Chart(curve, g.options.length == 3 ? 1 / 3 : .5))),
-        const SizedBox(height: 16),
-        const Text('¿Qué método te adivina mejor? (% de aciertos)'),
-        for (var i = 0; i < 5; i++) ...[
-          Text('${names[i]}: ${total == 0 ? 0 : (brain.hits[i] * 100 / total).round()} %'),
-          LinearProgressIndicator(value: total == 0 ? 0 : brain.hits[i] / total, minHeight: 8),
-          const SizedBox(height: 6),
-        ],
-      ]),
-    );
-  }
-}
-
-class Chart extends CustomPainter {
-  final List<double> data;
-  final double chance;
-  Chart(this.data, this.chance);
-  @override
-  void paint(Canvas c, Size s) {
-    final p = Paint()
-      ..style = PaintingStyle.stroke
-      ..color = Colors.grey;
-    c.drawRect(Offset.zero & s, p);
-    final y = s.height * (1 - chance);
-    c.drawLine(Offset(0, y), Offset(s.width, y), p);
-    if (data.length < 2) return;
-    final path = Path();
-    for (var i = 0; i < data.length; i++) {
-      final x = s.width * i / (data.length - 1), v = s.height * (1 - data[i]);
-      i == 0 ? path.moveTo(x, v) : path.lineTo(x, v);
-    }
-    c.drawPath(path, p
-      ..color = Colors.black87
-      ..strokeWidth = 2.5);
-  }
-  @override
-  bool shouldRepaint(Chart old) => true;
-}
-
-class Help extends StatelessWidget {
-  const Help({super.key});
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('¿Cómo aprende?')),
-        body: ListView(padding: const EdgeInsets.all(20), children: const [
-          Text('Las personas no jugamos realmente al azar: repetimos patrones.\n\n'
-              'En cada ronda, cinco métodos intentan adivinar tu próxima jugada antes de que la hagas:\n\n'
-              '1. Tus favoritas: qué eliges más.\n'
-              '2. Tu última jugada: qué sueles hacer después de ella.\n'
-              '3. Tus 2 últimas: secuencias un poco más largas.\n'
-              '4. Última jugada de ambos: cómo reaccionas a lo que pasó.\n'
-              '5. Red neuronal: mira las 3 últimas rondas y ajusta sus conexiones después de cada jugada.\n\n'
-              'La app le hace caso al que mejor ha estimado últimamente y elige la respuesta que más le conviene.\n\n'
-              'Las primeras 5 rondas juega al azar. Si tú juegas totalmente al azar, a la larga no podrá ganarte más que la suerte.\n\n'
-              'Todo queda en tu teléfono. Lo del Invitado no se guarda.'),
-        ]),
-      );
-}
+      body: SafeArea(
+        child: gameLayout(
+          header: Align(
+              alignment: Alignment.centerLeft,
+              child: Text('${widget.user} · ${g.rules}', style: const TextStyle(fontSize: 12))),
+          top: Tablet(
+              height: 120,
+              child: shown && appPick != null
+                  ? Sym(symId(g, appPick!), 64)
+                  : const Text('?', style: TextStyle(fontSize: 32, color: Colors.grey))),
+          middle: [
+            const SizedBox(height: 8),
+            Text(verdict.isEmpty ? 'Elige una tablilla para empezar.' : verdict,
+                style: const TextStyle(fontSize: 20)),
+            if (detail.isNotEmpty) Text(detail, style: const TextStyle(fontSize: 12)),
+            const SizedBox(height: 8),
+            Text('Marcador: tú ${count(-1)} · app ${count(1)} · empates ${count(0)}'),
+            if (learnInline)
+              ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  shape: const Border(),
+                  collapsedShape: const Border(),
+                  title: const Text('Aprendizaje'),
+                  children: [Padding(padding: const EdgeInsets.only(bottom: 12), child: LearnPanel(data()))]),
+          ],
+          bottom: Row(children: [
+          
