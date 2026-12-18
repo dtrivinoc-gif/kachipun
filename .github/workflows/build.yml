@@ -16,10 +16,7 @@ jobs:
           rm -rf app/test
           cd app
           flutter pub add shared_preferences
-          flutter pub add dev:flutter_launcher_icons
           sed -i 's/^flutter:$/flutter:\n  assets:\n    - logo.png/' pubspec.yaml
-          printf 'flutter_launcher_icons:\n  android: true\n  image_path: logo.png\n' > flutter_launcher_icons.yaml
-          dart run flutter_launcher_icons:main
           flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
