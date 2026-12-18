@@ -18,6 +18,7 @@ jobs:
           cp logo.png app/logo.png
           rm -rf app/test
           mkdir -p app/assets
+          curl -fsSL -o app/assets/pixel.ttf 'https://raw.githubusercontent.com/google/fonts/main/ofl/pixelifysans/PixelifySans%5Bwght%5D.ttf'
           python gen_sonidos.py app/assets
           python gen_icono.py logo.png app/android/app/src/main/res
           sed -i 's/android:label="[^"]*"/android:label="Ka shi pun"/' app/android/app/src/main/AndroidManifest.xml
@@ -25,7 +26,7 @@ jobs:
           cd app
           flutter pub add shared_preferences
           flutter pub add audioplayers
-          sed -i 's/^flutter:$/flutter:\n  assets:\n    - logo.png\n    - assets\/win.wav\n    - assets\/lose.wav/' pubspec.yaml
+          sed -i 's/^flutter:$/flutter:\n  fonts:\n    - family: Pixel\n      fonts:\n        - asset: assets\/pixel.ttf\n  assets:\n    - logo.png\n    - assets\/win.wav\n    - assets\/lose.wav/' pubspec.yaml
           flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
